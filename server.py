@@ -717,7 +717,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "list_clients":
             query = arguments.get("query")
-            response = clients_api.list_clients(company_id=COMPANY_ID, per_page=100)
+            response = _list_all(clients_api.list_clients, company_id=COMPANY_ID)
             clients = []
             for c in (response.data or []):
                 cd = c.to_dict()
@@ -1326,13 +1326,6 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q
             )
             docs = [d.to_dict() for d in (response.data or [])]
-            total_pages = getattr(response, 'last_page', 1) or 1
-            if total_pages > 1:
-                for page in range(2, total_pages + 1):
-                    page_resp = issued_api.list_issued_documents(
-                        company_id=COMPANY_ID, type="invoice", q=q, per_page=100, page=page
-                    )
-                    docs.extend([d.to_dict() for d in (page_resp.data or [])])
             if not docs:
                 return [TextContent(type="text", text=json.dumps({
                     "year": year, "status": "Nessuna fattura trovata per questo anno"
