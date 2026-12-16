@@ -8,6 +8,7 @@ Author: Mediaform s.c.r.l. (https://media-form.it)
 License: MIT
 """
 
+import calendar
 import json
 import os
 import traceback
@@ -598,6 +599,18 @@ async def list_tools():
     ]
 
 
+def _list_all(api_fn, **kwargs):
+    """Chiama api_fn scorrendo tutte le pagine (per_page=100) e restituisce
+    un oggetto con .data contenente tutti i documenti."""
+    from types import SimpleNamespace
+    first = api_fn(per_page=100, page=1, **kwargs)
+    data = list(first.data or [])
+    last_page = getattr(first, "last_page", 1) or 1
+    for page in range(2, last_page + 1):
+        data.extend(api_fn(per_page=100, page=page, **kwargs).data or [])
+    return SimpleNamespace(data=data, last_page=1)  # già scorse tutte le pagine
+
+
 @app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
@@ -609,11 +622,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             if month:
-                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else 29
+                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else calendar.monthrange(year, 2)[1]
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
 
-            response = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type=doc_type, q=q, per_page=100, fieldset="detailed"
+            response = _list_all(
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
             )
             invoices = []
             for doc in (response.data or []):
@@ -1217,10 +1230,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             query = arguments.get("query")
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             if month:
-                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else 29
+                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else calendar.monthrange(year, 2)[1]
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
-            response = received_api.list_received_documents(
-                company_id=COMPANY_ID, type=doc_type, q=q, per_page=100, fieldset="detailed"
+            response = _list_all(
+                received_api.list_received_documents, company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
             )
             docs = []
             for doc in (response.data or []):
@@ -1244,11 +1257,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             client_filter = (arguments.get("client_name") or "").lower().strip()
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
 
-            emesse_resp = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="invoice", q=q, per_page=100, fieldset="detailed"
+            emesse_resp = _list_all(
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q, fieldset="detailed"
             )
-            ndc_resp = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="credit_note", q=q, per_page=100, fieldset="detailed"
+            ndc_resp = _list_all(
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed"
             )
 
             totale_fatturato = totale_incassato = totale_ndc = 0
@@ -1283,8 +1296,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
             totale_costi = 0
             if not client_filter:
-                ricevute_resp = received_api.list_received_documents(
-                    company_id=COMPANY_ID, type="expense", q=q, per_page=100, fieldset="detailed"
+                ricevute_resp = _list_all(
+                    received_api.list_received_documents, company_id=COMPANY_ID, type="expense", q=q, fieldset="detailed"
                 )
                 totale_costi = sum(
                     d.to_dict().get('amount_gross') or d.to_dict().get('amount_net') or 0
@@ -1309,8 +1322,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         elif name == "check_numeration":
             year = arguments.get("year", datetime.now().year)
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
-            response = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="invoice", q=q, per_page=100
+            response = _list_all(
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q
             )
             docs = [d.to_dict() for d in (response.data or [])]
             total_pages = getattr(response, 'last_page', 1) or 1
