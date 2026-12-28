@@ -8,9 +8,11 @@ Author: Mediaform s.c.r.l. (https://media-form.it)
 License: MIT
 """
 
+import asyncio
 import json
 import os
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import fattureincloud_python_sdk as fic
@@ -54,6 +56,11 @@ companies_api = CompaniesApi(api_client)
 info_api = InfoApi(api_client)
 
 app = Server("fattureincloud")
+
+# The SDK is synchronous: run on the event loop, one slow read would stall every
+# other request, pings included. Reads run side by side; writes one at a time.
+_read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fic-read")
+_write_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fic-write")
 
 
 def get_total_from_doc(d):
@@ -600,6 +607,12 @@ async def list_tools():
 
 @app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+    read_only = {t.name for t in await list_tools() if t.annotations and t.annotations.readOnlyHint}
+    pool = _read_pool if name in read_only else _write_pool
+    return await asyncio.get_running_loop().run_in_executor(pool, _run_tool, name, arguments)
+
+
+def _run_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
         if name == "list_invoices":
             year = arguments.get("year", 2024)
@@ -1463,5 +1476,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    import asyncio
     asyncio.run(main())
