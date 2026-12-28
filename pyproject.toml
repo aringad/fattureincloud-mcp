@@ -37,7 +37,7 @@ classifiers = [
     "Topic :: Office/Business :: Financial :: Accounting",
 ]
 dependencies = [
-    "fattureincloud-python-sdk>=2.0.0",
+    "fattureincloud-python-sdk>=2.1.5",
     "mcp>=1.0.0",
     "python-dotenv>=1.0.0",
 ]
