@@ -57,6 +57,23 @@ info_api = InfoApi(api_client)
 app = Server("fattureincloud")
 
 
+def doc_to_dict(doc):
+    """to_dict() plus the amounts it leaves out: the SDK drops readOnly fields,
+    amount_gross included, even though the API returned them."""
+    d = doc.to_dict()
+    for field in ("amount_net", "amount_vat", "amount_gross"):
+        if d.get(field) is None:
+            value = getattr(doc, field, None)
+            if value is not None:
+                d[field] = value
+    return d
+
+
+def amount_or(d, field, fallback=0):
+    value = d.get(field)
+    return fallback if value is None else value
+
+
 def get_total_from_doc(d):
     payments = d.get('payments_list', [])
     if payments:
@@ -1264,7 +1281,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 issued_api.list_issued_documents, company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed"
             )
 
-            totale_fatturato = totale_incassato = totale_ndc = 0
+            totale_fatturato = totale_incassato = totale_ndc = imponibile_ricavi = 0
             fatture_non_pagate = []
 
             for doc in (emesse_resp.data or []):
@@ -1273,6 +1290,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if client_filter and client_filter not in client_name.lower():
                     continue
                 totale_fatturato += get_total_from_doc(d)
+                imponibile_ricavi += amount_or(doc_to_dict(doc), 'amount_net')
                 for p in d.get('payments_list', []):
                     status = str(p.get('status', '')).replace('IssuedDocumentStatus.', '')
                     if status == 'paid':
@@ -1291,18 +1309,27 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if client_filter and client_filter not in client_name.lower():
                     continue
                 totale_ndc += abs(get_total_from_doc(d))
+                imponibile_ricavi -= abs(amount_or(doc_to_dict(doc), 'amount_net'))
 
             fatturato_netto = totale_fatturato - totale_ndc
 
-            totale_costi = 0
+            spese = ndc_passive = imponibile_costi = 0
             if not client_filter:
-                ricevute_resp = _list_all(
-                    received_api.list_received_documents, company_id=COMPANY_ID, type="expense", q=q, fieldset="detailed"
-                )
-                totale_costi = sum(
-                    d.to_dict().get('amount_gross') or d.to_dict().get('amount_net') or 0
-                    for d in (ricevute_resp.data or [])
-                )
+                ricevuti = {}
+                for tipo in ("expense", "passive_credit_note"):
+                    ricevute_resp = _list_all(
+                        received_api.list_received_documents, company_id=COMPANY_ID, type=tipo, q=q, fieldset="detailed"
+                    )
+                    ricevuti[tipo] = [doc_to_dict(doc) for doc in ricevute_resp.data]
+                for d in ricevuti["expense"]:
+                    netto = amount_or(d, "amount_net")
+                    spese += amount_or(d, "amount_gross", netto)
+                    imponibile_costi += netto
+                for d in ricevuti["passive_credit_note"]:
+                    netto = amount_or(d, "amount_net")
+                    ndc_passive += abs(amount_or(d, "amount_gross", netto))
+                    imponibile_costi -= abs(netto)
+            totale_costi = spese - ndc_passive
 
             fatture_non_pagate.sort(key=lambda x: x.get('due_date', ''))
             result = {
@@ -1314,7 +1341,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "incassato": round(totale_incassato, 2),
                 "da_incassare": round(fatturato_netto - totale_incassato, 2),
                 "costi_totali": round(totale_costi, 2) if not client_filter else "N/A (filtro cliente attivo)",
-                "margine_lordo": round(fatturato_netto - totale_costi, 2) if not client_filter else "N/A",
+                "note_credito_passive": round(ndc_passive, 2) if not client_filter else "N/A",
+                "ricavi_imponibile": round(imponibile_ricavi, 2),
+                "costi_imponibile": round(imponibile_costi, 2) if not client_filter else "N/A",
+                "margine_lordo": round(imponibile_ricavi - imponibile_costi, 2) if not client_filter else "N/A",
+                "nota": "Fatturato, incassato e costi_totali sono IVA inclusa; margine_lordo = ricavi_imponibile - costi_imponibile (IVA esclusa). Note di credito già sottratte.",
                 "prossime_scadenze": fatture_non_pagate[:10]
             }
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]

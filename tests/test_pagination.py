@@ -80,8 +80,13 @@ def test_get_situation_totals_include_every_page(server):
         return (invoices if type == "invoice" else credit_notes)(**kwargs)
 
     expenses = _paged([[{"amount_gross": 20}], [{"amount_gross": 30}]])
+    no_documents = _paged([[]])
+
+    def received(*, type, **kwargs):
+        return (expenses if type == "expense" else no_documents)(**kwargs)
+
     with patch.object(server.issued_api, "list_issued_documents", side_effect=issued), \
-         patch.object(server.received_api, "list_received_documents", expenses):
+         patch.object(server.received_api, "list_received_documents", side_effect=received):
         result = _call(server, "get_situation", {"year": 2026})
 
     assert result["fatturato_lordo"] == 150
