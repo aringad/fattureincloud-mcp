@@ -10,6 +10,7 @@ License: MIT
 
 import json
 import os
+import time
 import traceback
 from datetime import datetime, timedelta
 
@@ -20,6 +21,7 @@ from fattureincloud_python_sdk.api.received_documents_api import ReceivedDocumen
 from fattureincloud_python_sdk.api.clients_api import ClientsApi
 from fattureincloud_python_sdk.api.companies_api import CompaniesApi
 from fattureincloud_python_sdk.api.info_api import InfoApi
+from urllib3.util.retry import Retry
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -44,7 +46,37 @@ SENDER_EMAIL = os.getenv("FIC_SENDER_EMAIL", "")
 
 configuration = fic.Configuration()
 configuration.access_token = ACCESS_TOKEN
+# Connection errors only: _call_api_with_retry handles HTTP statuses, because
+# urllib3 would sleep for any Retry-After, however long.
+configuration.retries = Retry(3, respect_retry_after_header=False)
 api_client = fic.ApiClient(configuration)
+
+HTTP_RETRIES = 3
+RETRY_MAX_WAIT = 60
+GATEWAY_ERRORS = (502, 503, 504)
+_send = api_client.call_api
+
+
+def _call_api_with_retry(method, *args, **kwargs):
+    """Send a request, retrying on 429 (any method: it was not processed) and on
+    502/503/504 (GET only: a write may have gone through despite the error)."""
+    for attempt in range(HTTP_RETRIES + 1):
+        response = _send(method, *args, **kwargs)
+        retryable = response.status == 429 or (method == "GET" and response.status in GATEWAY_ERRORS)
+        if not retryable or attempt == HTTP_RETRIES:
+            return response
+        try:
+            wait = float(response.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            wait = 2 ** attempt
+        if wait > RETRY_MAX_WAIT:
+            return response
+        response.read()
+        time.sleep(max(wait, 0))
+
+
+api_client.call_api = _call_api_with_retry
+
 
 issued_api = IssuedDocumentsApi(api_client)
 einvoice_api = IssuedEInvoicesApi(api_client)
