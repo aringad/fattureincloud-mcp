@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fatture in Cloud MCP Server - v2.0.0
+"""Fatture in Cloud MCP Server - v2.0.1
 
 MCP Server per integrare Fatture in Cloud con Claude AI.
 Permette di gestire fatture elettroniche italiane tramite conversazione.
@@ -8,10 +8,11 @@ Author: Mediaform s.c.r.l. (https://media-form.it)
 License: MIT
 """
 
+import calendar
 import json
 import os
 import traceback
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import fattureincloud_python_sdk as fic
 from fattureincloud_python_sdk.api.issued_documents_api import IssuedDocumentsApi
@@ -54,6 +55,74 @@ companies_api = CompaniesApi(api_client)
 info_api = InfoApi(api_client)
 
 app = Server("fattureincloud")
+
+
+def doc_to_dict(doc):
+    """to_dict() plus the amounts it leaves out: the SDK drops readOnly fields,
+    amount_gross included, even though the API returned them."""
+    d = doc.to_dict()
+    for field in ("amount_net", "amount_vat", "amount_gross"):
+        if d.get(field) is None:
+            value = getattr(doc, field, None)
+            if value is not None:
+                d[field] = value
+    return d
+
+
+def amount_or(d, field, fallback=0):
+    value = d.get(field)
+    return fallback if value is None else value
+
+
+def day(value):
+    """YYYY-MM-DD from a date, a datetime or their string form; None if empty."""
+    return str(value)[:10] if value else None
+
+
+# A self-invoice and the expense it refers to can be dated some days apart.
+SELF_INVOICE_MATCH_DAYS = 31
+
+
+def split_self_invoices(self_invoices, expenses):
+    """Separate self-invoices that are the only record of a cost from those whose
+    purchase is already registered as an expense, which would count twice.
+
+    Same purchase = same supplier and taxable amount, with the same number or a
+    date within SELF_INVOICE_MATCH_DAYS. Each expense can cover one self-invoice."""
+    def supplier_keys(d):
+        entity = d.get("entity") or {}
+        name = " ".join((entity.get("name") or "").lower().split())
+        vat = (entity.get("vat_number") or "").replace(" ", "").upper()
+        return {k for k in (("name", name), ("vat", vat)) if k[1]}
+
+    def number(d):
+        return (d.get("invoice_number") or "").strip().lower()
+
+    def distance(a, b):
+        if number(a) and number(a) == number(b):
+            return -1
+        if not a.get("date") or not b.get("date"):
+            return None
+        gap = abs((date.fromisoformat(day(a["date"])) - date.fromisoformat(day(b["date"]))).days)
+        return gap if gap <= SELF_INVOICE_MATCH_DAYS else None
+
+    candidates = []
+    for i, s in enumerate(self_invoices):
+        for j, e in enumerate(expenses):
+            if (supplier_keys(s) & supplier_keys(e)
+                    and abs(amount_or(s, "amount_net") - amount_or(e, "amount_net")) < 0.01):
+                gap = distance(s, e)
+                if gap is not None:
+                    candidates.append((gap, i, j))
+    matched, used = set(), set()
+    for _, i, j in sorted(candidates):
+        if i not in matched and j not in used:
+            matched.add(i)
+            used.add(j)
+    return (
+        [d for i, d in enumerate(self_invoices) if i not in matched],
+        [d for i, d in enumerate(self_invoices) if i in matched],
+    )
 
 
 def get_total_from_doc(d):
@@ -598,6 +667,18 @@ async def list_tools():
     ]
 
 
+def _list_all(api_fn, **kwargs):
+    """Chiama api_fn scorrendo tutte le pagine (per_page=100) e restituisce
+    un oggetto con .data contenente tutti i documenti."""
+    from types import SimpleNamespace
+    first = api_fn(per_page=100, page=1, **kwargs)
+    data = list(first.data or [])
+    last_page = getattr(first, "last_page", 1) or 1
+    for page in range(2, last_page + 1):
+        data.extend(api_fn(per_page=100, page=page, **kwargs).data or [])
+    return SimpleNamespace(data=data, last_page=1)  # già scorse tutte le pagine
+
+
 @app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
@@ -609,11 +690,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             if month:
-                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else 29
+                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else calendar.monthrange(year, 2)[1]
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
 
-            response = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type=doc_type, q=q, per_page=100, fieldset="detailed"
+            response = _list_all(
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
             )
             invoices = []
             for doc in (response.data or []):
@@ -704,7 +785,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "list_clients":
             query = arguments.get("query")
-            response = clients_api.list_clients(company_id=COMPANY_ID, per_page=100)
+            response = _list_all(clients_api.list_clients, company_id=COMPANY_ID)
             clients = []
             for c in (response.data or []):
                 cd = c.to_dict()
@@ -1217,10 +1298,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             query = arguments.get("query")
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             if month:
-                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else 29
+                last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else calendar.monthrange(year, 2)[1]
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
-            response = received_api.list_received_documents(
-                company_id=COMPANY_ID, type=doc_type, q=q, per_page=100, fieldset="detailed"
+            response = _list_all(
+                received_api.list_received_documents, company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
             )
             docs = []
             for doc in (response.data or []):
@@ -1244,14 +1325,14 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             client_filter = (arguments.get("client_name") or "").lower().strip()
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
 
-            emesse_resp = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="invoice", q=q, per_page=100, fieldset="detailed"
+            emesse_resp = _list_all(
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q, fieldset="detailed"
             )
-            ndc_resp = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="credit_note", q=q, per_page=100, fieldset="detailed"
+            ndc_resp = _list_all(
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed"
             )
 
-            totale_fatturato = totale_incassato = totale_ndc = 0
+            totale_fatturato = totale_incassato = totale_ndc = imponibile_ricavi = 0
             fatture_non_pagate = []
 
             for doc in (emesse_resp.data or []):
@@ -1260,6 +1341,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if client_filter and client_filter not in client_name.lower():
                     continue
                 totale_fatturato += get_total_from_doc(d)
+                imponibile_ricavi += amount_or(doc_to_dict(doc), 'amount_net')
                 for p in d.get('payments_list', []):
                     status = str(p.get('status', '')).replace('IssuedDocumentStatus.', '')
                     if status == 'paid':
@@ -1278,18 +1360,36 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if client_filter and client_filter not in client_name.lower():
                     continue
                 totale_ndc += abs(get_total_from_doc(d))
+                imponibile_ricavi -= abs(amount_or(doc_to_dict(doc), 'amount_net'))
 
             fatturato_netto = totale_fatturato - totale_ndc
 
-            totale_costi = 0
+            spese = ndc_passive = imponibile_costi = costi_autofatture = 0
+            autofatture, autofatture_escluse = [], []
             if not client_filter:
-                ricevute_resp = received_api.list_received_documents(
-                    company_id=COMPANY_ID, type="expense", q=q, per_page=100, fieldset="detailed"
+                ricevuti = {}
+                for tipo in ("expense", "passive_credit_note", "self_invoice"):
+                    ricevute_resp = _list_all(
+                        received_api.list_received_documents, company_id=COMPANY_ID, type=tipo, q=q, fieldset="detailed"
+                    )
+                    ricevuti[tipo] = [doc_to_dict(doc) for doc in ricevute_resp.data]
+                for d in ricevuti["expense"]:
+                    netto = amount_or(d, "amount_net")
+                    spese += amount_or(d, "amount_gross", netto)
+                    imponibile_costi += netto
+                for d in ricevuti["passive_credit_note"]:
+                    netto = amount_or(d, "amount_net")
+                    ndc_passive += abs(amount_or(d, "amount_gross", netto))
+                    imponibile_costi -= abs(netto)
+                # Reverse charge: the VAT on a self-invoice is never paid to the
+                # supplier, so only its taxable amount is a cost.
+                autofatture, autofatture_escluse = split_self_invoices(
+                    ricevuti["self_invoice"], ricevuti["expense"]
                 )
-                totale_costi = sum(
-                    d.to_dict().get('amount_gross') or d.to_dict().get('amount_net') or 0
-                    for d in (ricevute_resp.data or [])
-                )
+                costi_autofatture = sum(amount_or(d, "amount_net") for d in autofatture)
+                spese += costi_autofatture
+                imponibile_costi += costi_autofatture
+            totale_costi = spese - ndc_passive
 
             fatture_non_pagate.sort(key=lambda x: x.get('due_date', ''))
             result = {
@@ -1301,7 +1401,19 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "incassato": round(totale_incassato, 2),
                 "da_incassare": round(fatturato_netto - totale_incassato, 2),
                 "costi_totali": round(totale_costi, 2) if not client_filter else "N/A (filtro cliente attivo)",
-                "margine_lordo": round(fatturato_netto - totale_costi, 2) if not client_filter else "N/A",
+                "note_credito_passive": round(ndc_passive, 2) if not client_filter else "N/A",
+                "autofatture_estere": {
+                    "conteggiate": len(autofatture),
+                    "imponibile": round(costi_autofatture, 2),
+                    "escluse_perche_gia_tra_le_spese": [{
+                        "id": d.get("id"), "number": d.get("invoice_number"), "date": day(d.get("date")),
+                        "supplier": (d.get("entity") or {}).get("name"), "amount_net": d.get("amount_net"),
+                    } for d in autofatture_escluse],
+                } if not client_filter else "N/A",
+                "ricavi_imponibile": round(imponibile_ricavi, 2),
+                "costi_imponibile": round(imponibile_costi, 2) if not client_filter else "N/A",
+                "margine_lordo": round(imponibile_ricavi - imponibile_costi, 2) if not client_filter else "N/A",
+                "nota": "Fatturato, incassato e costi_totali sono IVA inclusa; margine_lordo = ricavi_imponibile - costi_imponibile (IVA esclusa). Note di credito già sottratte. I costi includono le autofatture (self_invoice, es. fornitori esteri) per il solo imponibile, perché l'IVA in reverse charge non è pagata al fornitore; quelle già registrate come spesa (stesso fornitore e imponibile, stesso numero o data entro 31 giorni) sono escluse ed elencate in autofatture_estere.",
                 "prossime_scadenze": fatture_non_pagate[:10]
             }
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
@@ -1309,17 +1421,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         elif name == "check_numeration":
             year = arguments.get("year", datetime.now().year)
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
-            response = issued_api.list_issued_documents(
-                company_id=COMPANY_ID, type="invoice", q=q, per_page=100
+            response = _list_all(
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q
             )
             docs = [d.to_dict() for d in (response.data or [])]
-            total_pages = getattr(response, 'last_page', 1) or 1
-            if total_pages > 1:
-                for page in range(2, total_pages + 1):
-                    page_resp = issued_api.list_issued_documents(
-                        company_id=COMPANY_ID, type="invoice", q=q, per_page=100, page=page
-                    )
-                    docs.extend([d.to_dict() for d in (page_resp.data or [])])
             if not docs:
                 return [TextContent(type="text", text=json.dumps({
                     "year": year, "status": "Nessuna fattura trovata per questo anno"
