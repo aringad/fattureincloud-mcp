@@ -64,6 +64,11 @@ def get_total_from_doc(d):
     return sum((i.get('qty', 0) * i.get('gross_price', 0)) for i in items)
 
 
+def enum_value(v):
+    """Plain value of an SDK enum: str() on it gives 'IssuedDocumentStatus.PAID'."""
+    return getattr(v, "value", v)
+
+
 def get_client_by_id(client_id, *, company_id=None):
     if company_id is None:
         company_id = COMPANY_ID
@@ -660,7 +665,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 payments.append({
                     "amount": p.get("amount"),
                     "due_date": str(p.get("due_date", "")),
-                    "status": str(p.get("status", "")).replace("IssuedDocumentStatus.", ""),
+                    "status": enum_value(p.get("status")) or "",
                     "paid_date": str(p.get("paid_date", "")) if p.get("paid_date") else None,
                     "payment_account_id": pa.get("id") if isinstance(pa, dict) else None
                 })
@@ -1252,6 +1257,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             )
 
             totale_fatturato = totale_incassato = totale_ndc = 0
+            da_incassare = 0
             fatture_non_pagate = []
 
             for doc in (emesse_resp.data or []):
@@ -1260,11 +1266,14 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if client_filter and client_filter not in client_name.lower():
                     continue
                 totale_fatturato += get_total_from_doc(d)
+                if not d.get('payments_list'):
+                    da_incassare += get_total_from_doc(d)
                 for p in d.get('payments_list', []):
-                    status = str(p.get('status', '')).replace('IssuedDocumentStatus.', '')
+                    status = enum_value(p.get('status'))
                     if status == 'paid':
                         totale_incassato += p.get('amount', 0)
                     elif status == 'not_paid':
+                        da_incassare += p.get('amount', 0)
                         fatture_non_pagate.append({
                             "number": d.get("number"),
                             "client": client_name,
@@ -1278,6 +1287,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 if client_filter and client_filter not in client_name.lower():
                     continue
                 totale_ndc += abs(get_total_from_doc(d))
+                # A settled credit note no longer reduces what is still owed
+                da_incassare -= sum(
+                    abs(p.get('amount', 0)) for p in d.get('payments_list', [])
+                    if enum_value(p.get('status')) == 'not_paid'
+                )
 
             fatturato_netto = totale_fatturato - totale_ndc
 
@@ -1299,7 +1313,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "note_credito": round(totale_ndc, 2),
                 "fatturato_netto": round(fatturato_netto, 2),
                 "incassato": round(totale_incassato, 2),
-                "da_incassare": round(fatturato_netto - totale_incassato, 2),
+                "da_incassare": round(da_incassare, 2),
                 "costi_totali": round(totale_costi, 2) if not client_filter else "N/A (filtro cliente attivo)",
                 "margine_lordo": round(fatturato_netto - totale_costi, 2) if not client_filter else "N/A",
                 "prossime_scadenze": fatture_non_pagate[:10]
