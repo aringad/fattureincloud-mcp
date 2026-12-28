@@ -12,7 +12,7 @@ import calendar
 import json
 import os
 import traceback
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import fattureincloud_python_sdk as fic
 from fattureincloud_python_sdk.api.issued_documents_api import IssuedDocumentsApi
@@ -72,6 +72,57 @@ def doc_to_dict(doc):
 def amount_or(d, field, fallback=0):
     value = d.get(field)
     return fallback if value is None else value
+
+
+def day(value):
+    """YYYY-MM-DD from a date, a datetime or their string form; None if empty."""
+    return str(value)[:10] if value else None
+
+
+# A self-invoice and the expense it refers to can be dated some days apart.
+SELF_INVOICE_MATCH_DAYS = 31
+
+
+def split_self_invoices(self_invoices, expenses):
+    """Separate self-invoices that are the only record of a cost from those whose
+    purchase is already registered as an expense, which would count twice.
+
+    Same purchase = same supplier and taxable amount, with the same number or a
+    date within SELF_INVOICE_MATCH_DAYS. Each expense can cover one self-invoice."""
+    def supplier_keys(d):
+        entity = d.get("entity") or {}
+        name = " ".join((entity.get("name") or "").lower().split())
+        vat = (entity.get("vat_number") or "").replace(" ", "").upper()
+        return {k for k in (("name", name), ("vat", vat)) if k[1]}
+
+    def number(d):
+        return (d.get("invoice_number") or "").strip().lower()
+
+    def distance(a, b):
+        if number(a) and number(a) == number(b):
+            return -1
+        if not a.get("date") or not b.get("date"):
+            return None
+        gap = abs((date.fromisoformat(day(a["date"])) - date.fromisoformat(day(b["date"]))).days)
+        return gap if gap <= SELF_INVOICE_MATCH_DAYS else None
+
+    candidates = []
+    for i, s in enumerate(self_invoices):
+        for j, e in enumerate(expenses):
+            if (supplier_keys(s) & supplier_keys(e)
+                    and abs(amount_or(s, "amount_net") - amount_or(e, "amount_net")) < 0.01):
+                gap = distance(s, e)
+                if gap is not None:
+                    candidates.append((gap, i, j))
+    matched, used = set(), set()
+    for _, i, j in sorted(candidates):
+        if i not in matched and j not in used:
+            matched.add(i)
+            used.add(j)
+    return (
+        [d for i, d in enumerate(self_invoices) if i not in matched],
+        [d for i, d in enumerate(self_invoices) if i in matched],
+    )
 
 
 def get_total_from_doc(d):
@@ -1313,10 +1364,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
             fatturato_netto = totale_fatturato - totale_ndc
 
-            spese = ndc_passive = imponibile_costi = 0
+            spese = ndc_passive = imponibile_costi = costi_autofatture = 0
+            autofatture, autofatture_escluse = [], []
             if not client_filter:
                 ricevuti = {}
-                for tipo in ("expense", "passive_credit_note"):
+                for tipo in ("expense", "passive_credit_note", "self_invoice"):
                     ricevute_resp = _list_all(
                         received_api.list_received_documents, company_id=COMPANY_ID, type=tipo, q=q, fieldset="detailed"
                     )
@@ -1329,6 +1381,14 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     netto = amount_or(d, "amount_net")
                     ndc_passive += abs(amount_or(d, "amount_gross", netto))
                     imponibile_costi -= abs(netto)
+                # Reverse charge: the VAT on a self-invoice is never paid to the
+                # supplier, so only its taxable amount is a cost.
+                autofatture, autofatture_escluse = split_self_invoices(
+                    ricevuti["self_invoice"], ricevuti["expense"]
+                )
+                costi_autofatture = sum(amount_or(d, "amount_net") for d in autofatture)
+                spese += costi_autofatture
+                imponibile_costi += costi_autofatture
             totale_costi = spese - ndc_passive
 
             fatture_non_pagate.sort(key=lambda x: x.get('due_date', ''))
@@ -1342,10 +1402,18 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "da_incassare": round(fatturato_netto - totale_incassato, 2),
                 "costi_totali": round(totale_costi, 2) if not client_filter else "N/A (filtro cliente attivo)",
                 "note_credito_passive": round(ndc_passive, 2) if not client_filter else "N/A",
+                "autofatture_estere": {
+                    "conteggiate": len(autofatture),
+                    "imponibile": round(costi_autofatture, 2),
+                    "escluse_perche_gia_tra_le_spese": [{
+                        "id": d.get("id"), "number": d.get("invoice_number"), "date": day(d.get("date")),
+                        "supplier": (d.get("entity") or {}).get("name"), "amount_net": d.get("amount_net"),
+                    } for d in autofatture_escluse],
+                } if not client_filter else "N/A",
                 "ricavi_imponibile": round(imponibile_ricavi, 2),
                 "costi_imponibile": round(imponibile_costi, 2) if not client_filter else "N/A",
                 "margine_lordo": round(imponibile_ricavi - imponibile_costi, 2) if not client_filter else "N/A",
-                "nota": "Fatturato, incassato e costi_totali sono IVA inclusa; margine_lordo = ricavi_imponibile - costi_imponibile (IVA esclusa). Note di credito già sottratte.",
+                "nota": "Fatturato, incassato e costi_totali sono IVA inclusa; margine_lordo = ricavi_imponibile - costi_imponibile (IVA esclusa). Note di credito già sottratte. I costi includono le autofatture (self_invoice, es. fornitori esteri) per il solo imponibile, perché l'IVA in reverse charge non è pagata al fornitore; quelle già registrate come spesa (stesso fornitore e imponibile, stesso numero o data entro 31 giorni) sono escluse ed elencate in autofatture_estere.",
                 "prossime_scadenze": fatture_non_pagate[:10]
             }
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
