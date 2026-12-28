@@ -86,6 +86,7 @@
     {"name": "get_invoice_status", "description": "Read the e-invoice / SDI status of a document."},
     {"name": "send_email", "description": "Send a courtesy copy of a document by email. Requires the FIC_SENDER_EMAIL env var."},
     {"name": "list_received_documents", "description": "List received (supplier) documents — expenses or received credit notes — for a year, with optional month and free-text query."},
+    {"name": "list_pending_received_documents", "description": "List supplier documents received but not yet registered ('Da registrare'). Read-only."},
     {"name": "get_situation", "description": "Yearly financial dashboard: net revenue (invoices minus credit notes), collected, outstanding, costs, margin. Optional client filter."},
     {"name": "check_numeration", "description": "Verify invoice numbering continuity for a given year. Reports gaps."},
     {"name": "list_cost_centers", "description": "List configured cost AND revenue centers (deduplicated union of the two FIC API endpoints, matching the 'Analisi centri c/r' view in FattureInCloud's UI). Validation on issued document mutations matches the input against revenue_centers only; validation on received document mutations matches against cost_centers only."},

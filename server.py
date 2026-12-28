@@ -20,6 +20,7 @@ from fattureincloud_python_sdk.api.received_documents_api import ReceivedDocumen
 from fattureincloud_python_sdk.api.clients_api import ClientsApi
 from fattureincloud_python_sdk.api.companies_api import CompaniesApi
 from fattureincloud_python_sdk.api.info_api import InfoApi
+from fattureincloud_python_sdk.exceptions import ApiException
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -95,6 +96,43 @@ def get_ei_code_for_client(client_id, *, company_id=None):
         return '0000000'
     except:
         return '0000000'
+
+
+# Channels a document in "Acquisti > Da registrare" can come from (agyo = SDI).
+PENDING_TYPES = ("agyo", "mail", "browser")
+
+
+def list_pending(channel):
+    """Every pending document of a channel, plus how many the API says there are.
+
+    Read from the raw JSON: the API sends `date` as a datetime
+    ('2026-12-24 13:13:25') and the SDK model only accepts plain dates, so SDK
+    deserialization fails. The raw call does not raise on HTTP errors either."""
+    docs, total, page, last_page = [], 0, 1, 1
+    while page <= last_page:
+        response = received_api.list_pending_received_documents_without_preload_content(
+            company_id=COMPANY_ID, type=channel, fieldset="detailed", per_page=100, page=page
+        )
+        if not 200 <= response.status <= 299:
+            raise ApiException(
+                status=response.status, reason=response.reason,
+                body=response.data.decode("utf-8", "replace"),
+            )
+        payload = json.loads(response.data)
+        docs.extend(payload["data"])
+        # `total` counts the documents of every channel, whatever `type` was
+        # asked for; the figure for each channel is in `counters`.
+        total = (payload.get("counters") or {}).get(channel)
+        if total is None:
+            total = payload.get("total", len(docs))
+        last_page = payload.get("last_page") or 1
+        page += 1
+    return docs, total
+
+
+def day(value):
+    """YYYY-MM-DD from a date, a datetime or their string form; None if empty."""
+    return str(value)[:10] if value else None
 
 
 @cache.cached("cost_centers", ttl=timedelta(hours=24))
@@ -530,6 +568,18 @@ async def list_tools():
                     "query": {"type": "string", "description": "Filtro testuale (opzionale)"}
                 },
                 "required": ["year"]
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="list_pending_received_documents",
+            description="Lista documenti passivi in attesa ('Acquisti > Da registrare'): ricevuti ma non ancora registrati tra le spese, quindi assenti da list_received_documents e get_situation. Restituisce {total, returned, complete, documents}. Read-only: la registrazione si fa solo dal sito di Fatture in Cloud.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": list(PENDING_TYPES), "description": "Canale di arrivo: agyo (SDI), mail, browser (opzionale, default: tutti)"},
+                    "query": {"type": "string", "description": "Filtro su fornitore, oggetto o nome file (opzionale)"}
+                }
             },
             annotations=_ann(read_only=True, idempotent=True),
         ),
@@ -1238,6 +1288,36 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     entry["cost_center"] = d["rc_center"]
                 docs.append(entry)
             return [TextContent(type="text", text=json.dumps(docs, indent=2, ensure_ascii=False))]
+
+        elif name == "list_pending_received_documents":
+            query = (arguments.get("query") or "").lower()
+            channel = arguments.get("type")
+            docs, total, read = [], 0, 0
+            for pending_type in ([channel] if channel else PENDING_TYPES):
+                rows, expected = list_pending(pending_type)
+                total += expected
+                read += len(rows)
+                for d in rows:
+                    text = f"{d.get('supplier_name') or ''} {d.get('subject') or ''} {d.get('filename') or ''}"
+                    if query and query not in text.lower():
+                        continue
+                    docs.append({
+                        "id": d.get("id"),
+                        "source": pending_type,
+                        "document_type": d.get("document_type"),
+                        "date": day(d.get("date")),
+                        # "emssion_date" is how the API spells it
+                        "emission_date": day(d.get("emssion_date") or d.get("emission_date")),
+                        "supplier": d.get("supplier_name"),
+                        "subject": d.get("subject"),
+                        "filename": d.get("filename"),
+                        "amount_net": d.get("amount_net"),
+                        "amount_vat": d.get("amount_vat"),
+                        "total": d.get("amount_gross"),
+                        "import_error": d.get("import_error"),
+                    })
+            result = {"total": total, "returned": len(docs), "complete": read == total, "documents": docs}
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "get_situation":
             year = arguments.get("year", datetime.now().year)
