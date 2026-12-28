@@ -1227,12 +1227,14 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 d = doc.to_dict()
                 supplier_name = d.get('entity', {}).get('name', '') if d.get('entity') else ''
                 desc = d.get('description', '') or ''
-                if query and query.lower() not in f"{supplier_name} {desc}".lower():
+                if query and query.lower() not in f"{supplier_name} {desc} {d.get('invoice_number') or ''}".lower():
                     continue
                 entry = {
-                    "id": d.get("id"), "number": d.get("number"),
+                    "id": d.get("id"), "number": d.get("invoice_number"),
                     "date": str(d.get("date", "")), "supplier": supplier_name,
-                    "description": desc[:80], "total": d.get('amount_gross') or d.get('amount_net') or 0
+                    "description": desc[:80],
+                    # to_dict() drops readOnly fields, amount_gross included
+                    "total": d.get('amount_gross') or getattr(doc, 'amount_gross', None) or d.get('amount_net') or 0
                 }
                 if d.get("rc_center"):
                     entry["cost_center"] = d["rc_center"]
@@ -1390,7 +1392,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "category": d.get("category"),
                 "amount_net": d.get("amount_net"),
                 "amount_vat": d.get("amount_vat"),
-                "amount_gross": d.get("amount_gross"),
+                # to_dict() drops readOnly fields, amount_gross included
+                "amount_gross": d.get("amount_gross") or getattr(response.data, "amount_gross", None),
                 "items": items,
                 "payments": payments,
             }
