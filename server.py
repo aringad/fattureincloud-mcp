@@ -80,6 +80,14 @@ def get_client_by_id(client_id, *, company_id=None):
         return None
 
 
+# FIC names received credit notes differently from issued ones.
+RECEIVED_TYPE_ALIASES = {"credit_note": "passive_credit_note"}
+
+
+def received_type(doc_type):
+    return RECEIVED_TYPE_ALIASES.get(doc_type, doc_type)
+
+
 def get_ei_code_for_client(client_id, *, company_id=None):
     if company_id is None:
         company_id = COMPANY_ID
@@ -520,13 +528,13 @@ async def list_tools():
         ),
         Tool(
             name="list_received_documents",
-            description="Lista fatture PASSIVE (ricevute dai fornitori). Parametri: year, month (opzionale), type (opzionale: expense, credit_note)",
+            description="Lista fatture PASSIVE (ricevute dai fornitori). Parametri: year, month (opzionale), type (opzionale: expense, passive_credit_note, passive_delivery_note, self_invoice)",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "year": {"type": "integer", "description": "Anno"},
                     "month": {"type": "integer", "description": "Mese 1-12 (opzionale)"},
-                    "type": {"type": "string", "description": "Tipo: expense, credit_note (default: expense)"},
+                    "type": {"type": "string", "description": "Tipo: expense (default), passive_credit_note (accetta anche credit_note), passive_delivery_note, self_invoice (autofatture, es. fornitori esteri)"},
                     "query": {"type": "string", "description": "Filtro testuale (opzionale)"}
                 },
                 "required": ["year"]
@@ -583,7 +591,7 @@ async def list_tools():
                 "properties": {
                     "supplier_name": {"type": "string", "description": "Nome/Ragione sociale del fornitore"},
                     "supplier_vat_number": {"type": "string", "description": "Partita IVA del fornitore (opzionale)"},
-                    "type": {"type": "string", "description": "Tipo: expense (default) o credit_note"},
+                    "type": {"type": "string", "description": "Tipo: expense (default) o passive_credit_note (accetta anche credit_note)"},
                     "date": {"type": "string", "description": "Data documento YYYY-MM-DD (default: oggi)"},
                     "amount_net": {"type": "number", "description": "Importo netto"},
                     "amount_vat": {"type": "number", "description": "Importo IVA"},
@@ -1213,7 +1221,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         elif name == "list_received_documents":
             year = arguments.get("year", datetime.now().year)
             month = arguments.get("month")
-            doc_type = arguments.get("type", "expense")
+            doc_type = received_type(arguments.get("type", "expense"))
             query = arguments.get("query")
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             if month:
@@ -1408,7 +1416,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         "error": f"cost_center '{cost_center}' non esiste. Disponibili: {known}."
                     }, ensure_ascii=False))]
 
-            doc_type = arguments.get("type", "expense")
+            doc_type = received_type(arguments.get("type", "expense"))
             date_str = arguments.get("date", datetime.now().strftime("%Y-%m-%d"))
             amount_net = arguments["amount_net"]
             amount_vat = arguments.get("amount_vat", 0)
