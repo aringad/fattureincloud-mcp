@@ -226,25 +226,25 @@ def test_get_invoice_exposes_revenue_center(server_module):
 
 def test_list_invoices_includes_revenue_center(server_module):
     server = server_module
-    doc1 = MagicMock()
+    doc1 = MagicMock(id=1, amount_net=None, amount_vat=None, amount_gross=None)
     doc1.to_dict.return_value = {
         "id": 1, "number": 1, "date": "2026-01-01", "entity": {"name": "C1"},
         "subject": "", "visible_subject": "", "rc_center": "Project Alpha",
         "items_list": [], "payments_list": [],
     }
-    doc2 = MagicMock()
+    doc2 = MagicMock(id=2, amount_net=None, amount_vat=None, amount_gross=None)
     doc2.to_dict.return_value = {
         "id": 2, "number": 2, "date": "2026-01-15", "entity": {"name": "C2"},
         "subject": "", "visible_subject": "",
         "items_list": [], "payments_list": [],
     }
-    list_response = MagicMock()
+    list_response = MagicMock(total=2, last_page=1)
     list_response.data = [doc1, doc2]
 
     with patch.object(server.issued_api, "list_issued_documents", return_value=list_response):
         result = _run(server.call_tool("list_invoices", {"year": 2026}))
 
-    invoices = json.loads(result[0].text)
+    invoices = json.loads(result[0].text)["documents"]
     assert invoices[0]["revenue_center"] == "Project Alpha"
     assert "revenue_center" not in invoices[1]
 
@@ -384,24 +384,24 @@ def test_get_received_document_exposes_cost_center(server_module):
 
 def test_list_received_documents_includes_cost_center(server_module):
     server = server_module
-    doc1 = MagicMock()
+    doc1 = MagicMock(id=1, amount_net=None, amount_vat=None, amount_gross=None)
     doc1.to_dict.return_value = {
         "id": 1, "number": "F-1", "date": "2026-01-01",
         "entity": {"name": "Supplier A"}, "description": "",
         "amount_gross": 100, "rc_center": "Project Alpha",
     }
-    doc2 = MagicMock()
+    doc2 = MagicMock(id=2, amount_net=None, amount_vat=None, amount_gross=None)
     doc2.to_dict.return_value = {
         "id": 2, "number": "F-2", "date": "2026-01-15",
         "entity": {"name": "Supplier B"}, "description": "",
         "amount_gross": 200,
     }
-    list_response = MagicMock()
+    list_response = MagicMock(total=2, last_page=1)
     list_response.data = [doc1, doc2]
 
     with patch.object(server.received_api, "list_received_documents", return_value=list_response):
         result = _run(server.call_tool("list_received_documents", {"year": 2026}))
 
-    docs = json.loads(result[0].text)
+    docs = json.loads(result[0].text)["documents"]
     assert docs[0]["cost_center"] == "Project Alpha"
     assert "cost_center" not in docs[1]

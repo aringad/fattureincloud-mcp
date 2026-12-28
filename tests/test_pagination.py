@@ -56,8 +56,8 @@ def test_list_clients_finds_client_beyond_first_page(server):
         [{"id": 100, "name": "Zeta"}],
     ])
     with patch.object(server.clients_api, "list_clients", api):
-        assert len(_call(server, "list_clients", {})) == 101
-        assert [c["id"] for c in _call(server, "list_clients", {"query": "zeta"})] == [100]
+        assert _call(server, "list_clients", {})["returned"] == 101
+        assert [c["id"] for c in _call(server, "list_clients", {"query": "zeta"})["clients"]] == [100]
 
 
 @pytest.mark.parametrize("tool,api_name,method", [
@@ -67,7 +67,7 @@ def test_list_clients_finds_client_beyond_first_page(server):
 def test_document_lists_read_every_page(server, tool, api_name, method):
     api = _paged([[{"id": 1}], [{"id": 2}]])
     with patch.object(getattr(server, api_name), method, api):
-        assert [d["id"] for d in _call(server, tool, {"year": 2026})] == [1, 2]
+        assert [d["id"] for d in _call(server, tool, {"year": 2026})["documents"]] == [1, 2]
 
 
 def test_get_situation_totals_include_every_page(server):
