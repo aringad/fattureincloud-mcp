@@ -11,7 +11,8 @@ License: MIT
 import json
 import os
 import traceback
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from threading import Lock
 
 import fattureincloud_python_sdk as fic
 from fattureincloud_python_sdk.api.issued_documents_api import IssuedDocumentsApi
@@ -54,6 +55,7 @@ companies_api = CompaniesApi(api_client)
 info_api = InfoApi(api_client)
 
 app = Server("fattureincloud")
+received_payment_lock = Lock()
 
 
 def get_total_from_doc(d):
@@ -574,6 +576,32 @@ async def list_tools():
                 "required": ["document_id"]
             },
             annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="list_payment_accounts",
+            description="Elenca ID e nomi dei conti di saldo per registrare un pagamento.",
+            inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
+            name="register_received_payment",
+            description=(
+                "Registra il saldo integrale di una rata già pagata al fornitore. "
+                "Usa l'ID rata da get_received_document e l'ID conto da list_payment_accounts. "
+                "Chiedi conferma all'utente prima di registrare il saldo."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "integer", "minimum": 1},
+                    "payment_id": {"type": "integer", "minimum": 1},
+                    "paid_date": {"type": "string", "format": "date"},
+                    "payment_account_id": {"type": "integer", "minimum": 1},
+                },
+                "required": ["document_id", "payment_id", "paid_date", "payment_account_id"],
+                "additionalProperties": False,
+            },
+            annotations=_ann(destructive=True, idempotent=True),
         ),
         Tool(
             name="create_received_document",
@@ -1374,6 +1402,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             payments = []
             for p in d.get("payments_list", []) or []:
                 payments.append({
+                    "id": p.get("id"),
                     "amount": p.get("amount"),
                     "due_date": str(p.get("due_date", "")),
                     "status": str(p.get("status", "")).replace("ReceivedDocumentStatus.", ""),
@@ -1397,6 +1426,16 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             if d.get("rc_center"):
                 result["cost_center"] = d["rc_center"]
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
+
+        elif name == "list_payment_accounts":
+            accounts = info_api.list_payment_accounts(company_id=COMPANY_ID).data or []
+            result = [{"id": account.id, "name": account.name} for account in accounts]
+            return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
+
+        elif name == "register_received_payment":
+            with received_payment_lock:
+                result = register_received_payment(**arguments)
+            return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
 
         elif name == "create_received_document":
             cost_center = arguments.get("cost_center")
@@ -1455,6 +1494,65 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
     except Exception as e:
         return [TextContent(type="text", text=f"Errore: {str(e)}\n{traceback.format_exc()}")]
+
+
+def register_received_payment(document_id, payment_id, paid_date, payment_account_id):
+    paid_on = date.fromisoformat(paid_date)
+    if paid_date != paid_on.isoformat():
+        raise ValueError("Indica la data di pagamento nel formato YYYY-MM-DD.")
+
+    document = received_api.get_received_document(
+        company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+    ).data
+    payments = (document.payments_list or []) if document else []
+    matches = [payment for payment in payments if payment.id == payment_id]
+    if len(matches) != 1:
+        raise ValueError("ID rata assente o ambiguo nel documento indicato.")
+    payment = matches[0]
+    account = payment.payment_account
+    result = {
+        "document_id": document_id,
+        "payment_id": payment_id,
+        "paid_date": paid_date,
+        "payment_account_id": payment_account_id,
+    }
+
+    if (
+        payment.status == "paid" and payment.paid_date == paid_on
+        and account and account.id == payment_account_id
+    ):
+        return {**result, "status": "already_registered"}
+    if payment.status != "not_paid":
+        raise ValueError("La rata deve risultare da pagare per registrare il saldo.")
+
+    accounts = info_api.list_payment_accounts(company_id=COMPANY_ID).data or []
+    selected_account = next((entry for entry in accounts if entry.id == payment_account_id), None)
+    if selected_account is None:
+        raise ValueError("Il conto di saldo indicato non esiste.")
+
+    # Send the complete schedule and explicitly preserve the document type,
+    # since the SDK otherwise defaults it to expense.
+    schedule = [entry.to_dict() for entry in payments]
+    schedule[payments.index(payment)].update(
+        status="paid",
+        paid_date=paid_date,
+        payment_account={"id": selected_account.id, "type": selected_account.type},
+    )
+    received_api.modify_received_document(
+        company_id=COMPANY_ID,
+        document_id=document_id,
+        modify_received_document_request={"data": {"type": document.type, "payments_list": schedule}},
+    )
+    updated = received_api.get_received_document(
+        company_id=COMPANY_ID, document_id=document_id, fieldset="detailed"
+    ).data
+    for entry in (updated.payments_list or []) if updated else []:
+        if (
+            entry.id == payment_id and entry.status == "paid" and entry.paid_date == paid_on
+            and entry.payment_account and entry.payment_account.id == payment_account_id
+        ):
+            return {**result, "status": "registered"}
+    raise ValueError("Fatture in Cloud non ha confermato il saldo della rata. Verifica il documento.")
 
 
 async def main():
