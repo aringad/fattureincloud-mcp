@@ -35,13 +35,20 @@ MCP server that connects Claude (Desktop, Code, or any MCP client) to **FattureI
 | `get_invoice_status` | E-invoice status for a document |
 | `send_email` | Send a courtesy copy by email |
 | `list_received_documents` | List supplier documents (exposes `cost_center` when present) |
-| `get_received_document` | Full detail of a received document by ID |
+| `get_received_document` | Full detail of a received document by ID, including installment IDs |
+| `list_payment_accounts` | List settlement accounts with their IDs |
+| `register_received_payment` | Record the full payment of an existing supplier installment |
 | `create_received_document` | Create a passive document / expense (optional `cost_center`) |
 | `list_cost_centers` | List configured cost / revenue centers |
 | `get_situation` | Yearly dashboard: net revenue, collected, outstanding, costs, margin |
 | `check_numeration` | Verify invoice numbering continuity |
 
-> Marking payments as "paid" is intentionally not exposed: the FattureInCloud API requires a payment account that cannot be reliably retrieved through the SDK. Use the FattureInCloud web panel for that operation.
+To record a supplier payment that has already occurred, look up the installment ID
+with `get_received_document` and the settlement account ID with `list_payment_accounts`.
+Call `register_received_payment` with `document_id`, `payment_id`, `payment_account_id`,
+and the actual `paid_date` (YYYY-MM-DD). The token needs write access to received
+documents. Repeating the same request returns `already_registered`. An installment
+already settled with different details requires manual review.
 
 ## Installation
 
